@@ -105,7 +105,7 @@ CSS = """
 }
 
 .chip-on {
-    background-color: #2B2412;
+    background-color: rgba(43, 36, 18, 0.80);
     border: 1px solid rgba(255, 176, 32, 0.55);
 }
 """
