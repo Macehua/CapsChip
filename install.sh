@@ -16,12 +16,19 @@ PYTHON="$(command -v python3 || true)"
 
 die() { echo "Error: $*" >&2; exit 1; }
 
+# Solo mata procesos que sean realmente Python ejecutando capschip.py.
 stop_running() {
+    local proc cmd first
     for proc in /proc/[0-9]*; do
         [ -r "$proc/cmdline" ] || continue
         cmd="$(tr '\0' ' ' < "$proc/cmdline" 2>/dev/null)" || continue
+        first="${cmd%% *}"
+        case "${first##*/}" in
+            python3|python3.*|python) ;;
+            *) continue ;;
+        esac
         case "$cmd" in
-            *"python3"*"$APP.py"*) kill "${proc#/proc/}" 2>/dev/null || true ;;
+            *"$APP.py"*) kill "${proc#/proc/}" 2>/dev/null || true ;;
         esac
     done
     sleep 0.4
