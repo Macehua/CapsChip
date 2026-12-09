@@ -183,7 +183,7 @@ CSS = """
 }
 
 .wl-chip.off {
-    border-color: rgba(255, 176, 32, 0.30);
+    border-color: rgba(255, 255, 255, 0.22);
 }
 
 .wl-icon {
@@ -191,7 +191,7 @@ CSS = """
 }
 
 .wl-icon.off {
-    color: rgba(255, 176, 32, 0.55);
+    color: rgba(255, 255, 255, 0.85);
 }
 
 .wl-text {
@@ -202,7 +202,7 @@ CSS = """
 }
 
 .wl-text.off {
-    color: rgba(255, 176, 32, 0.85);
+    color: #FFFFFF;
 }
 """
 

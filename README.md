@@ -148,8 +148,8 @@ Los colores del aviso de Wayland están en el bloque `CSS`, en las reglas
 `.wl-text`, `.wl-icon` y `.wl-chip`:
 
 ```css
-.wl-text { color: #FFB020; }                  /* letras ámbar */
-.wl-text.off { color: rgba(255, 176, 32, 0.85); }  /* al desactivar, más tenue */
+.wl-text { color: #FFB020; }   /* activado: ámbar */
+.wl-text.off { color: #FFFFFF; }  /* desactivado: blanco */
 ```
 
 El icono del aviso Wayland es `caps-lock-symbolic` (con `input-keyboard-symbolic`
