@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CapsChip — indicador gráfico de Bloq Mayús para X11.
+CapsChip — indicador gráfico de Bloq Mayús para X11 y KDE Plasma (Wayland).
 
-Muestra un chip pequeño y discreto en la esquina superior derecha cada vez
-que se activa Bloq Mayús. Mientras Caps Lock siga activo, el chip permanece
-visible; al desactivarlo se desvanece. No tiene decoración, no roba el foco,
-no aparece en la barra de tareas y deja pasar los clics.
+En X11 muestra un chip pequeño y discreto en la esquina superior derecha cada
+vez que se activa Bloq Mayús. Mientras Caps Lock siga activo, el chip
+permanece visible; al desactivarlo se desvanece. No tiene decoración, no roba
+el foco, no aparece en la barra de tareas y deja pasar los clics.
+
+En Wayland no se puede colocar una ventana propia en la esquina (el compositor
+decide dónde va y además le da el foco, que es justo lo que rompía la escritura
+en la ventana activa). Por eso, en una sesión Wayland de KDE Plasma, CapsChip
+usa el OSD nativo de plasmashell: un aviso sin ventana, que no roba el foco ni
+el cursor de texto.
 
 Detección: XkbGetState() vía libX11 (sin procesos externos, ~13 consultas
-por segundo al servidor X, coste despreciable).
+por segundo al servidor X, coste despreciable). También funciona en Wayland
+porque Plasma mantiene Xwayland y sincroniza el estado del teclado.
 
 Uso:
-    python3 capschip.py             # chip en la esquina (por defecto)
-    python3 capschip.py --popup     # aviso grande centrado
-    python3 capschip.py --demo      # muestra el indicador al arrancar
-    python3 capschip.py --once on   # pinta un estado y sale
+    python3 capschip.py                 # backend automático (OSD en Wayland)
+    python3 capschip.py --backend chip  # forzar el chip flotante (X11)
+    python3 capschip.py --popup         # aviso grande centrado (solo X11)
+    python3 capschip.py --demo          # muestra el indicador al arrancar
+    python3 capschip.py --once on       # pinta un estado y sale
 
 Licencia: MIT.
 """
@@ -28,6 +36,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 
 import gi
 
@@ -35,9 +44,14 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-__version__ = "1.0.0"
+try:  # GLib >= 2.74 separa las señales Unix en su propio módulo
+    from gi.repository import GLibUnix  # noqa: E402
+except ImportError:  # pragma: no cover - depende de la versión de GLib
+    GLibUnix = None
+
+__version__ = "1.1.0"
 
 # ---------------------------------------------------------------- constantes
 
@@ -283,6 +297,7 @@ def _make_transparent_window(css_class, click_through=True):
     win.set_skip_pager_hint(True)
     win.set_accept_focus(False)
     win.set_focus_on_map(False)
+    win.set_can_focus(False)
     win.set_keep_above(True)
     win.set_title("CapsChip")
     win.get_style_context().add_class(css_class)
@@ -294,8 +309,16 @@ def _make_transparent_window(css_class, click_through=True):
 
     def _on_realize(widget):
         window = widget.get_window()
-        if window is not None:
-            window.set_override_redirect(True)
+        if window is None:
+            return
+        window.set_override_redirect(True)
+        # Vaciar la región de entrada antes de mapear: así el servidor nunca
+        # considera la ventana como candidata a recibir el foco ni el puntero.
+        if click_through:
+            try:
+                _shape().clear_input(window.get_xid())
+            except Exception:
+                pass
 
     def _on_map(widget, _event):
         # El indicador es solo decorativo: los clics atraviesan la ventana.
@@ -594,6 +617,91 @@ class CapsChip:
             self._hold_id = GLib.timeout_add(self.LINGER_MS, self._fade_out)
 
 
+# ------------------------------------------------------------ OSD de Plasma
+
+def wayland_session():
+    """¿Estamos en Wayland? (aunque el proceso hable con Xwayland)."""
+    return (
+        os.environ.get("XDG_SESSION_TYPE") == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY"))
+    )
+
+
+class PlasmaOSD:
+    """Aviso nativo de KDE Plasma a través del servicio OSD de plasmashell.
+
+    No crea ninguna ventana: plasmashell dibuja su OSD (el mismo del volumen
+    o el brillo), que no recibe el foco y desaparece solo. Es la forma fiable
+    de mostrar un aviso superpuesto en Wayland sin quitarle el cursor de texto
+    a la ventana en la que estás escribiendo.
+    """
+
+    BUS_NAME = "org.kde.plasmashell"
+    OBJECT_PATH = "/org/kde/osdService"
+    INTERFACE = "org.kde.osdService"
+    ICON = "input-keyboard"
+
+    @classmethod
+    def available(cls):
+        """¿Hay un plasmashell escuchando en el bus de sesión?"""
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            reply = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (cls.BUS_NAME,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            owned, = reply.unpack()
+            return bool(owned)
+        except GLib.Error:
+            return False
+
+    def __init__(self):
+        self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._warned = False
+
+    def _warn(self, message):
+        if self._warned:
+            return
+        self._warned = True
+        print("CapsChip: %s" % message, file=sys.stderr)
+
+    def show(self, text):
+        try:
+            self._bus.call(
+                self.BUS_NAME,
+                self.OBJECT_PATH,
+                self.INTERFACE,
+                "showText",
+                GLib.Variant("(ss)", (self.ICON, text)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+                self._on_shown,
+                None,
+            )
+        except GLib.Error as err:
+            self._warn("no se pudo mostrar el OSD: %s" % err.message)
+
+    def _on_shown(self, bus, result, _data):
+        try:
+            bus.call_finish(result)
+        except GLib.Error as err:
+            self._warn("no se pudo mostrar el OSD: %s" % err.message)
+
+    def apply(self, on, initial=False):
+        if initial and not on:
+            return
+        self.show("BLOQ MAYÚS ACTIVADO" if on else "BLOQ MAYÚS DESACTIVADO")
+
+
 # ------------------------------------------------------------------ main
 
 def acquire_single_instance():
@@ -627,15 +735,54 @@ def acquire_single_instance():
     return False
 
 
+def select_backend(preference):
+    """Decide qué backend usar: 'chip' (X11) u 'osd' (Plasma/Wayland).
+
+    Devuelve None si no hay ninguno que pueda funcionar de forma segura.
+    """
+    if preference in ("chip", "osd"):
+        return preference
+
+    if wayland_session():
+        # Al iniciar sesión, plasmashell y CapsChip arrancan a la vez: puede
+        # tardar un instante en registrarse en el bus. Esperamos hasta 5 s.
+        for _ in range(25):
+            if PlasmaOSD.available():
+                return "osd"
+            time.sleep(0.2)
+        print(
+            "CapsChip: en Wayland necesito el OSD de KDE Plasma "
+            "(plasmashell) para avisar sin robarte el foco. Arranca una "
+            "sesión de Plasma o usa --backend chip (no recomendado).",
+            file=sys.stderr,
+        )
+        return None
+    return "chip"
+
+
+def create_indicator(backend, popup):
+    if backend == "osd":
+        try:
+            return PlasmaOSD()
+        except GLib.Error as err:
+            print("CapsChip: no se pudo abrir el bus de sesión: %s"
+                  % err.message, file=sys.stderr)
+            return None
+    return CapsOSD() if popup else CapsChip()
+
+
 def main():
     GLib.set_prgname("capschip")
     GLib.set_application_name("CapsChip")
 
     parser = argparse.ArgumentParser(
-        description="Indicador gráfico de Bloq Mayús para X11."
+        description="Indicador gráfico de Bloq Mayús para X11 y KDE Plasma."
     )
+    parser.add_argument("--backend", choices=["auto", "chip", "osd"],
+                        default="auto",
+                        help="cómo mostrar el aviso (auto por defecto)")
     parser.add_argument("--popup", action="store_true",
-                        help="usar el aviso grande centrado en vez del chip")
+                        help="aviso grande centrado en vez del chip (X11)")
     parser.add_argument("--demo", action="store_true",
                         help="mostrar el indicador al iniciar (prueba)")
     parser.add_argument("--once", choices=["on", "off"],
@@ -644,7 +791,15 @@ def main():
                         version="CapsChip %s" % __version__)
     args = parser.parse_args()
 
-    if not Gdk.Display.get_default():
+    backend = select_backend(args.backend)
+    if backend is None:
+        return 1
+
+    if backend == "chip" and wayland_session():
+        print("CapsChip: aviso: en Wayland el chip no se puede colocar y "
+              "puede quitar el foco; usa el backend OSD.", file=sys.stderr)
+
+    if backend == "chip" and not Gdk.Display.get_default():
         print("Error: no hay servidor X disponible.", file=sys.stderr)
         return 1
 
@@ -656,24 +811,33 @@ def main():
                   file=sys.stderr)
             return 0
 
-    caps = CapsLockState()
+    try:
+        caps = CapsLockState()
+    except Exception as err:
+        print("Error: %s" % err, file=sys.stderr)
+        return 1
     initial = caps.is_on()
 
-    provider = Gtk.CssProvider()
-    provider.load_from_data(CSS.encode("utf-8"))
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(),
-        provider,
-        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-    )
+    if backend == "chip":
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
 
-    indicator = CapsOSD() if args.popup else CapsChip()
+    indicator = create_indicator(backend, args.popup)
+    if indicator is None:
+        caps.close()
+        return 1
     state = {"last": bool(initial)}
 
     if args.once:
         indicator.apply(args.once == "on")
-        GLib.timeout_add(700, Gtk.main_quit)
-        Gtk.main()
+        loop = GLib.MainLoop()
+        GLib.timeout_add(700, lambda: (loop.quit(), False)[1])
+        loop.run()
         caps.close()
         return 0
 
@@ -694,15 +858,19 @@ def main():
 
     GLib.timeout_add(POLL_MS, poll)
 
+    loop = GLib.MainLoop()
+
     def _quit(*_args):
         caps.close()
-        Gtk.main_quit()
+        loop.quit()
         return False
 
+    add_signal = (GLibUnix.signal_add if GLibUnix is not None
+                  else GLib.unix_signal_add)
     for sig in (signal.SIGINT, signal.SIGTERM):
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, _quit)
+        add_signal(GLib.PRIORITY_HIGH, sig, _quit)
 
-    Gtk.main()
+    loop.run()
     caps.close()
     return 0
 
