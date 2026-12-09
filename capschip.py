@@ -98,7 +98,7 @@ if GtkLayerShell is None and not os.environ.get("CAPSCHIP_VENDOR_ENV"):
         except OSError:
             pass
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # ---------------------------------------------------------------- constantes
 
@@ -178,8 +178,8 @@ CSS = """
 .wl-chip {
     background-color: rgba(20, 21, 26, 0.94);
     border: 1px solid rgba(255, 176, 32, 0.55);
-    border-radius: 12px;
-    padding: 7px 14px 7px 10px;
+    border-radius: 10px;
+    padding: 6px;
 }
 
 .wl-chip.off {
@@ -191,17 +191,6 @@ CSS = """
 }
 
 .wl-icon.off {
-    color: rgba(255, 255, 255, 0.85);
-}
-
-.wl-text {
-    color: #FFB020;
-    font-family: "DejaVu Sans";
-    font-size: 10.5pt;
-    font-weight: bold;
-}
-
-.wl-text.off {
     color: #FFFFFF;
 }
 """
@@ -747,22 +736,23 @@ class CapsChip:
 
 
 class WaylandChip:
-    """Aviso en la esquina superior derecha sobre wlr-layer-shell.
+    """Cuadro pequeño en la esquina superior derecha sobre wlr-layer-shell.
 
-    Se muestra un instante (la mitad de lo que duraba el OSD de Plasma) y se
-    va con un fundido. La superficie vive en la capa OVERLAY y se declara sin
-    interactividad de teclado, así que no roba el foco ni el cursor de texto.
+    Si Caps Lock está activo, el icono ámbar se queda ahí como un vigilante;
+    al desactivarlo se pone blanco un instante y se desvanece. La superficie
+    vive en la capa OVERLAY y se declara sin interactividad de teclado, así
+    que no roba el foco ni el cursor de texto.
     """
 
-    MARGIN = 14
-    HOLD_MS = 900
+    MARGIN = 12
+    LINGER_MS = 420     # tiempo en blanco antes de desaparecer
     FADE_IN_MS = 90
     FADE_OUT_MS = 200
 
     def __init__(self):
         self.win = _make_layer_shell_window("wl-window", self.MARGIN)
 
-        box = Gtk.Box(spacing=8)
+        box = Gtk.Box()
         box.get_style_context().add_class("wl-chip")
         self.box = box
 
@@ -773,15 +763,12 @@ class WaylandChip:
         self.icon.set_pixel_size(22)
         self.icon.get_style_context().add_class("wl-icon")
 
-        self.label = Gtk.Label(label="BLOQ MAYÚS ACTIVADO")
-        self.label.get_style_context().add_class("wl-text")
-
         box.pack_start(self.icon, False, False, 0)
-        box.pack_start(self.label, False, False, 0)
         self.win.add(box)
 
         self._fade_id = None
         self._hold_id = None
+        self._visible = False
 
     def _cancel_timers(self):
         for attr in ("_fade_id", "_hold_id"):
@@ -810,17 +797,15 @@ class WaylandChip:
 
     def _style(self, on):
         for ctx in (self.box.get_style_context(),
-                    self.icon.get_style_context(),
-                    self.label.get_style_context()):
+                    self.icon.get_style_context()):
             if on:
                 ctx.remove_class("off")
             else:
                 ctx.add_class("off")
-        self.label.set_text("BLOQ MAYÚS ACTIVADO" if on
-                            else "BLOQ MAYÚS DESACTIVADO")
 
     def _hide(self):
         self.win.hide()
+        self._visible = False
 
     def _begin_fade_out(self):
         self._hold_id = None
@@ -828,15 +813,23 @@ class WaylandChip:
         return False
 
     def apply(self, on, initial=False):
-        if initial and not on:
-            return
         self._cancel_timers()
         self._style(on)
-        if not self.win.get_visible():
-            self.win.show_all()
-            self.win.set_opacity(0.0)
-        self._animate(1.0, self.FADE_IN_MS)
-        self._hold_id = GLib.timeout_add(self.HOLD_MS, self._begin_fade_out)
+        if on:
+            if not self.win.get_visible():
+                self.win.show_all()
+                self.win.set_opacity(0.0)
+            self._visible = True
+            self._animate(1.0, self.FADE_IN_MS)
+        else:
+            if not self._visible:
+                return
+            if initial:
+                self._hide()
+                return
+            # deja ver el estado desactivado un instante antes de irse
+            self._hold_id = GLib.timeout_add(self.LINGER_MS,
+                                             self._begin_fade_out)
 
 
 # ------------------------------------------------------------ OSD de Plasma

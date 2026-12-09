@@ -4,18 +4,19 @@
 
 - **X11:** un chip pequeño en la esquina superior derecha mientras Caps Lock
   está activo.
-- **Wayland (KDE Plasma, sway…):** un aviso anclado arriba a la derecha con
-  letras ámbar que aparece un instante y se va. Usa `wlr-layer-shell`, así que
-  no abre una ventana normal, no roba el foco y no hace desaparecer el cursor
-  de texto de la ventana en la que escribes.
+- **Wayland (KDE Plasma, sway…):** un cuadro pequeño con el icono ámbar
+  anclado arriba a la derecha. Mientras Caps Lock sigue activo se queda ahí
+  como un vigilante; al desactivarlo se pone blanco un instante y se va. Usa
+  `wlr-layer-shell`, así que no abre una ventana normal, no roba el foco y no
+  hace desaparecer el cursor de texto de la ventana en la que escribes.
 
 <p align="center">
   <img src="docs/preview.png" alt="CapsChip en la esquina superior derecha" width="150">
 </p>
 
 ```
-X11     →  chip ámbar con el icono de Bloq Mayús, fijo en la esquina
-Wayland →  aviso ámbar arriba a la derecha, ~1 s y se desvanece
+X11     →  chip cuadrado ámbar con el icono de Bloq Mayús, fijo en la esquina
+Wayland →  el mismo cuadro anclado arriba a la derecha; blanco al desactivar
 ```
 
 ## Por qué existe
@@ -28,14 +29,14 @@ de PyGObject, sin demonios raros y sin tocar tu configuración del teclado.
 
 ## Características
 
-- **Discreto:** chip de 34 px en la esquina (X11) o aviso compacto arriba a
-  la derecha (Wayland), nunca un cartel en medio de la pantalla.
+- **Discreto:** un cuadro de ~34 px con el icono, en la esquina, nunca un
+  cartel en medio de la pantalla.
 - **No molesta:** en X11 el chip no tiene bordes, no aparece en la barra de
   tareas, no roba el foco y los clics lo atraviesan. En Wayland la superficie
   va en una capa *overlay* sin interactividad de teclado y con la región de
   entrada vacía: ni foco, ni cursor, ni clics bloqueados.
-- **Breve:** el aviso de Wayland dura la mitad que el OSD clásico de Plasma
-  (~1 s, configurable).
+- **Vigilante:** mientras Caps Lock está activo, el icono ámbar se queda en
+  la esquina (también en Wayland) y se va al desactivarlo.
 - **Respeta tu panel:** el chip se coloca dentro del área útil, así que no
   queda tapado por el panel de XFCE ni por el dock.
 - **Multi-monitor:** aparece en el monitor donde está el puntero.
@@ -135,34 +136,34 @@ MARGIN    = 12     # separación a la esquina
 LINGER_MS = 420    # cuánto sigue en gris al desactivar
 ```
 
-En `WaylandChip` (aviso de Wayland):
+En `WaylandChip` (chip de Wayland):
 
 ```python
-MARGIN       = 14     # separación a la esquina
-HOLD_MS      = 900    # tiempo visible (la mitad del OSD de Plasma)
+MARGIN       = 12     # separación a la esquina
+LINGER_MS    = 420    # cuánto sigue en blanco al desactivar
 FADE_IN_MS   = 90
 FADE_OUT_MS  = 200
 ```
 
-Los colores del aviso de Wayland están en el bloque `CSS`, en las reglas
-`.wl-text`, `.wl-icon` y `.wl-chip`:
+Los colores del chip de Wayland están en el bloque `CSS`, en las reglas
+`.wl-icon` y `.wl-chip`:
 
 ```css
-.wl-text { color: #FFB020; }   /* activado: ámbar */
-.wl-text.off { color: #FFFFFF; }  /* desactivado: blanco */
+.wl-icon { color: #FFB020; }   /* activado: ámbar */
+.wl-icon.off { color: #FFFFFF; }  /* desactivado: blanco */
 ```
 
-El icono del aviso Wayland es `caps-lock-symbolic` (con `input-keyboard-symbolic`
-como respaldo) y se colorea con la misma regla `.wl-icon`.
+El icono es `caps-lock-symbolic` (con `input-keyboard-symbolic` como respaldo).
 
 ## Cómo funciona
 
 - **Detección:** `XkbGetState()` vía `libX11` (ctypes) cada 75 ms. En Wayland
   se consulta a Xwayland, que Plasma mantiene y sincroniza con el teclado.
-- **Wayland (aviso):** una superficie `wlr-layer-shell` en la capa `OVERLAY`,
+- **Wayland (chip):** una superficie `wlr-layer-shell` en la capa `OVERLAY`,
   anclada a los bordes superior y derecho, con `keyboard_interactivity = none`
   y la región de entrada vacía (`set_pass_through`). La dibuja GTK con un
-  fondo RGBA y el texto en ámbar; se desvanece sola a los ~0,9 s.
+  fondo RGBA y el icono en ámbar; se queda mientras Caps Lock siga activo y
+  al desactivar pasa a blanco y se desvanece.
 - **X11 (chip):** una `Gtk.Window` sin decorar con visual RGBA, icono dibujado
   con Cairo, *override-redirect*, siempre encima, sin foco y con la región de
   entrada X vaciada con `XShapeCombineRectangles` para que los clics la
@@ -231,13 +232,13 @@ Comprueba que existe `~/.config/autostart/capschip.desktop` y que la ruta del
 
 ## English
 
-CapsChip is a tiny Caps Lock indicator. On X11 it shows a 34 px chip in the
-top-right corner while Caps Lock is on. On Wayland it uses wlr-layer-shell to
-anchor a small amber toast to the top-right corner for about a second; the
-surface has no keyboard interactivity and an empty input region, so it never
-steals focus or the text cursor. If gtk-layer-shell is unavailable, it falls
-back to Plasma's native OSD. Single Python file, GTK 3 + PyGObject, MIT
-licensed.
+CapsChip is a tiny Caps Lock indicator. It shows a small square chip with the
+Caps Lock icon in the top-right corner while Caps Lock is on; on Wayland the
+chip is anchored with wlr-layer-shell, and turning Caps Lock off makes it
+white for a moment before it fades away. The surface has no keyboard
+interactivity and an empty input region, so it never steals focus or the text
+cursor. If gtk-layer-shell is unavailable, it falls back to Plasma's native
+OSD. Single Python file, GTK 3 + PyGObject, MIT licensed.
 
 ## Licencia
 
