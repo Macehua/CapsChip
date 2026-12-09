@@ -8,19 +8,22 @@ vez que se activa Bloq Mayús. Mientras Caps Lock siga activo, el chip
 permanece visible; al desactivarlo se desvanece. No tiene decoración, no roba
 el foco, no aparece en la barra de tareas y deja pasar los clics.
 
-En Wayland no se puede colocar una ventana propia en la esquina (el compositor
-decide dónde va y además le da el foco, que es justo lo que rompía la escritura
-en la ventana activa). Por eso, en una sesión Wayland de KDE Plasma, CapsChip
-usa el OSD nativo de plasmashell: un aviso sin ventana, que no roba el foco ni
-el cursor de texto.
+En Wayland no se puede colocar una ventana propia en la esquina: el
+compositor decide dónde va y además le da el foco, que es justo lo que rompía
+la escritura en la ventana activa. Por eso CapsChip usa wlr-layer-shell
+(gtk-layer-shell) para crear una superficie OVERLAY anclada arriba a la
+derecha, sin interactividad de teclado, que se muestra un instante y se va.
+Si gtk-layer-shell no está disponible, cae al OSD nativo de Plasma.
 
 Detección: XkbGetState() vía libX11 (sin procesos externos, ~13 consultas
 por segundo al servidor X, coste despreciable). También funciona en Wayland
 porque Plasma mantiene Xwayland y sincroniza el estado del teclado.
 
 Uso:
-    python3 capschip.py                 # backend automático (OSD en Wayland)
+    python3 capschip.py                 # backend automático (layer en Wayland)
+    python3 capschip.py --backend layer # anclar arriba a la derecha (Wayland)
     python3 capschip.py --backend chip  # forzar el chip flotante (X11)
+    python3 capschip.py --backend osd   # forzar el OSD de Plasma (Wayland)
     python3 capschip.py --popup         # aviso grande centrado (solo X11)
     python3 capschip.py --demo          # muestra el indicador al arrancar
     python3 capschip.py --once on       # pinta un estado y sale
@@ -32,6 +35,7 @@ import argparse
 import ctypes
 import ctypes.util
 import fcntl
+import glob
 import os
 import signal
 import sys
@@ -51,7 +55,50 @@ try:  # GLib >= 2.74 separa las señales Unix en su propio módulo
 except ImportError:  # pragma: no cover - depende de la versión de GLib
     GLibUnix = None
 
-__version__ = "1.1.0"
+
+# ------------------------------------------------------- soporte layer-shell
+
+def _load_layer_shell():
+    """Carga GtkLayerShell si está instalado en el sistema."""
+    try:
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell as _shell
+        return _shell
+    except (ValueError, ImportError):
+        return None
+
+
+GtkLayerShell = _load_layer_shell()
+
+# Si gtk-layer-shell no está instalado pero el instalador dejó una copia en
+# vendor/, hay que reiniciar el proceso con GI_TYPELIB_PATH y LD_LIBRARY_PATH
+# (el cargador dinámico solo los lee al arrancar).
+if GtkLayerShell is None and not os.environ.get("CAPSCHIP_VENDOR_ENV"):
+    _base_dir = os.path.dirname(os.path.abspath(__file__))
+    _vendor_dirs = None
+    for _lib in glob.glob(os.path.join(_base_dir, "vendor", "usr", "lib", "*",
+                                       "libgtk-layer-shell.so.0")):
+        _lib_dir = os.path.dirname(_lib)
+        _gir_dir = os.path.join(_lib_dir, "girepository-1.0")
+        if os.path.isfile(os.path.join(_gir_dir, "GtkLayerShell-0.1.typelib")):
+            _vendor_dirs = (_gir_dir, _lib_dir)
+            break
+    if _vendor_dirs is not None:
+        _gir_dir, _lib_dir = _vendor_dirs
+        _env = os.environ.copy()
+        _env["CAPSCHIP_VENDOR_ENV"] = "1"
+        _env["GI_TYPELIB_PATH"] = _gir_dir + (
+            ":" + _env["GI_TYPELIB_PATH"] if _env.get("GI_TYPELIB_PATH") else "")
+        _env["LD_LIBRARY_PATH"] = _lib_dir + (
+            ":" + _env["LD_LIBRARY_PATH"] if _env.get("LD_LIBRARY_PATH") else "")
+        try:
+            os.execve(sys.executable,
+                      [sys.executable, os.path.abspath(__file__)]
+                      + sys.argv[1:], _env)
+        except OSError:
+            pass
+
+__version__ = "1.2.0"
 
 # ---------------------------------------------------------------- constantes
 
@@ -121,6 +168,41 @@ CSS = """
 .chip-on {
     background-color: rgba(43, 36, 18, 0.75);
     border: 1px solid rgba(255, 176, 32, 0.55);
+}
+
+/* Aviso de Wayland (capa OVERLAY anclada arriba a la derecha) */
+.wl-window, .wl-window:backdrop {
+    background-color: transparent;
+}
+
+.wl-chip {
+    background-color: rgba(20, 21, 26, 0.94);
+    border: 1px solid rgba(255, 176, 32, 0.55);
+    border-radius: 12px;
+    padding: 7px 14px 7px 10px;
+}
+
+.wl-chip.off {
+    border-color: rgba(255, 176, 32, 0.30);
+}
+
+.wl-icon {
+    color: #FFB020;
+}
+
+.wl-icon.off {
+    color: rgba(255, 176, 32, 0.55);
+}
+
+.wl-text {
+    color: #FFB020;
+    font-family: "DejaVu Sans";
+    font-size: 10.5pt;
+    font-weight: bold;
+}
+
+.wl-text.off {
+    color: rgba(255, 176, 32, 0.85);
 }
 """
 
@@ -331,6 +413,53 @@ def _make_transparent_window(css_class, click_through=True):
 
     win.connect("realize", _on_realize)
     win.connect("map-event", _on_map)
+    return win
+
+
+def _make_layer_shell_window(css_class, margin=14):
+    """Ventana anclada a la esquina superior derecha con wlr-layer-shell.
+
+    Es la única forma de colocar una superficie propia en Wayland: una capa
+    OVERLAY sin interactividad de teclado. Así no roba el foco, no mueve el
+    cursor de texto y los clics la atraviesan.
+    """
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    GtkLayerShell.init_for_window(win)
+    GtkLayerShell.set_namespace(win, "capschip")
+    GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.RIGHT, True)
+    GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, margin)
+    GtkLayerShell.set_margin(win, GtkLayerShell.Edge.RIGHT, margin)
+    if hasattr(GtkLayerShell, "set_keyboard_mode"):
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+    else:  # versiones antiguas de la librería
+        GtkLayerShell.set_keyboard_interactivity(
+            win, GtkLayerShell.KeyboardMode.NONE)
+
+    win.set_decorated(False)
+    win.set_resizable(False)
+    win.set_app_paintable(True)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.get_style_context().add_class(css_class)
+
+    screen = win.get_screen()
+    visual = screen.get_rgba_visual()
+    if visual is not None and screen.is_composited():
+        win.set_visual(visual)
+
+    def _on_realize(widget):
+        window = widget.get_window()
+        if window is not None and hasattr(window, "set_pass_through"):
+            try:
+                window.set_pass_through(True)
+            except Exception:
+                pass
+
+    win.connect("realize", _on_realize)
     return win
 
 
@@ -617,6 +746,99 @@ class CapsChip:
             self._hold_id = GLib.timeout_add(self.LINGER_MS, self._fade_out)
 
 
+class WaylandChip:
+    """Aviso en la esquina superior derecha sobre wlr-layer-shell.
+
+    Se muestra un instante (la mitad de lo que duraba el OSD de Plasma) y se
+    va con un fundido. La superficie vive en la capa OVERLAY y se declara sin
+    interactividad de teclado, así que no roba el foco ni el cursor de texto.
+    """
+
+    MARGIN = 14
+    HOLD_MS = 900
+    FADE_IN_MS = 90
+    FADE_OUT_MS = 200
+
+    def __init__(self):
+        self.win = _make_layer_shell_window("wl-window", self.MARGIN)
+
+        box = Gtk.Box(spacing=8)
+        box.get_style_context().add_class("wl-chip")
+        self.box = box
+
+        theme = Gtk.IconTheme.get_default()
+        name = ("caps-lock-symbolic" if theme.has_icon("caps-lock-symbolic")
+                else "input-keyboard-symbolic")
+        self.icon = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.BUTTON)
+        self.icon.set_pixel_size(22)
+        self.icon.get_style_context().add_class("wl-icon")
+
+        self.label = Gtk.Label(label="BLOQ MAYÚS ACTIVADO")
+        self.label.get_style_context().add_class("wl-text")
+
+        box.pack_start(self.icon, False, False, 0)
+        box.pack_start(self.label, False, False, 0)
+        self.win.add(box)
+
+        self._fade_id = None
+        self._hold_id = None
+
+    def _cancel_timers(self):
+        for attr in ("_fade_id", "_hold_id"):
+            tid = getattr(self, attr)
+            if tid:
+                GLib.source_remove(tid)
+                setattr(self, attr, None)
+
+    def _animate(self, target, duration_ms, done=None):
+        start = self.win.get_opacity()
+        steps = max(1, int(duration_ms / 15))
+        counter = {"i": 0}
+
+        def tick():
+            counter["i"] += 1
+            t = min(1.0, counter["i"] / steps)
+            self.win.set_opacity(start + (target - start) * _ease(t))
+            if t >= 1.0:
+                self._fade_id = None
+                if done:
+                    done()
+                return False
+            return True
+
+        self._fade_id = GLib.timeout_add(15, tick)
+
+    def _style(self, on):
+        for ctx in (self.box.get_style_context(),
+                    self.icon.get_style_context(),
+                    self.label.get_style_context()):
+            if on:
+                ctx.remove_class("off")
+            else:
+                ctx.add_class("off")
+        self.label.set_text("BLOQ MAYÚS ACTIVADO" if on
+                            else "BLOQ MAYÚS DESACTIVADO")
+
+    def _hide(self):
+        self.win.hide()
+
+    def _begin_fade_out(self):
+        self._hold_id = None
+        self._animate(0.0, self.FADE_OUT_MS, self._hide)
+        return False
+
+    def apply(self, on, initial=False):
+        if initial and not on:
+            return
+        self._cancel_timers()
+        self._style(on)
+        if not self.win.get_visible():
+            self.win.show_all()
+            self.win.set_opacity(0.0)
+        self._animate(1.0, self.FADE_IN_MS)
+        self._hold_id = GLib.timeout_add(self.HOLD_MS, self._begin_fade_out)
+
+
 # ------------------------------------------------------------ OSD de Plasma
 
 def wayland_session():
@@ -625,6 +847,12 @@ def wayland_session():
         os.environ.get("XDG_SESSION_TYPE") == "wayland"
         or bool(os.environ.get("WAYLAND_DISPLAY"))
     )
+
+
+def gdk_is_wayland():
+    """¿La ventana de GTK se está dibujando con el backend Wayland?"""
+    display = Gdk.Display.get_default()
+    return display is not None and "Wayland" in type(display).__name__
 
 
 class PlasmaOSD:
@@ -736,24 +964,26 @@ def acquire_single_instance():
 
 
 def select_backend(preference):
-    """Decide qué backend usar: 'chip' (X11) u 'osd' (Plasma/Wayland).
+    """Decide qué backend usar: 'layer', 'chip' (X11) u 'osd' (Plasma).
 
     Devuelve None si no hay ninguno que pueda funcionar de forma segura.
     """
-    if preference in ("chip", "osd"):
+    if preference in ("layer", "chip", "osd"):
         return preference
 
     if wayland_session():
-        # Al iniciar sesión, plasmashell y CapsChip arrancan a la vez: puede
-        # tardar un instante en registrarse en el bus. Esperamos hasta 5 s.
+        if GtkLayerShell is not None and gdk_is_wayland():
+            return "layer"
+        # Sin layer-shell, queda el OSD de plasmashell. Al iniciar sesión
+        # puede tardar un instante en registrarse en el bus: hasta 5 s.
         for _ in range(25):
             if PlasmaOSD.available():
                 return "osd"
             time.sleep(0.2)
         print(
-            "CapsChip: en Wayland necesito el OSD de KDE Plasma "
-            "(plasmashell) para avisar sin robarte el foco. Arranca una "
-            "sesión de Plasma o usa --backend chip (no recomendado).",
+            "CapsChip: en Wayland necesito gtk-layer-shell para el aviso en "
+            "la esquina, o el OSD de KDE Plasma. Instala "
+            "gir1.2-gtklayershell-0.1 o arranca una sesión de Plasma.",
             file=sys.stderr,
         )
         return None
@@ -761,6 +991,8 @@ def select_backend(preference):
 
 
 def create_indicator(backend, popup):
+    if backend == "layer":
+        return WaylandChip()
     if backend == "osd":
         try:
             return PlasmaOSD()
@@ -778,7 +1010,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Indicador gráfico de Bloq Mayús para X11 y KDE Plasma."
     )
-    parser.add_argument("--backend", choices=["auto", "chip", "osd"],
+    parser.add_argument("--backend", choices=["auto", "layer", "chip", "osd"],
                         default="auto",
                         help="cómo mostrar el aviso (auto por defecto)")
     parser.add_argument("--popup", action="store_true",
@@ -794,10 +1026,18 @@ def main():
     backend = select_backend(args.backend)
     if backend is None:
         return 1
+    print("CapsChip %s (backend: %s)" % (__version__, backend),
+          file=sys.stderr)
+
+    if backend == "layer" and (GtkLayerShell is None or not gdk_is_wayland()):
+        print("CapsChip: el backend layer necesita GTK sobre Wayland y "
+              "gtk-layer-shell (gir1.2-gtklayershell-0.1).", file=sys.stderr)
+        return 1
 
     if backend == "chip" and wayland_session():
         print("CapsChip: aviso: en Wayland el chip no se puede colocar y "
-              "puede quitar el foco; usa el backend OSD.", file=sys.stderr)
+              "puede quitar el foco; usa el backend layer u osd.",
+              file=sys.stderr)
 
     if backend == "chip" and not Gdk.Display.get_default():
         print("Error: no hay servidor X disponible.", file=sys.stderr)
@@ -818,7 +1058,7 @@ def main():
         return 1
     initial = caps.is_on()
 
-    if backend == "chip":
+    if backend in ("chip", "layer"):
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_screen(

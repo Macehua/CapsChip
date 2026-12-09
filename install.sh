@@ -88,8 +88,8 @@ start_wanted() {
 
 if [ "${1:-}" = "--uninstall" ]; then
     stop_running
-    rm -f "$DEST" "$AUTOSTART"
-    rmdir "$DEST_DIR" 2>/dev/null || true
+    rm -f "$AUTOSTART"
+    rm -rf -- "$DEST_DIR"
     have_systemd && systemctl --user daemon-reload >/dev/null 2>&1 || true
     echo "CapsChip desinstalado."
     exit 0
@@ -109,6 +109,45 @@ EOF
 
 mkdir -p "$DEST_DIR" "$(dirname "$AUTOSTART")"
 install -m 755 "$SRC" "$DEST"
+
+# gtk-layer-shell permite anclar el aviso a la esquina superior derecha en
+# Wayland. Si no está instalado en el sistema, se usa una copia local del
+# paquete de la distro: no hace falta root. Si no se puede, CapsChip cae al
+# OSD nativo de Plasma.
+install_layer_shell() {
+    if "$PYTHON" -c 'import gi; gi.require_version("GtkLayerShell","0.1"); from gi.repository import GtkLayerShell' >/dev/null 2>&1; then
+        return 0
+    fi
+    command -v apt-get >/dev/null 2>&1 || return 0
+    command -v dpkg-deb >/dev/null 2>&1 || return 0
+
+    local tmp lib libdir girdir deb
+    tmp="$(mktemp -d)" || return 0
+    if (cd "$tmp" && apt-get download libgtk-layer-shell0 \
+            gir1.2-gtklayershell-0.1 >/dev/null 2>&1); then
+        rm -rf -- "$DEST_DIR/vendor"
+        mkdir -p "$DEST_DIR/vendor"
+        for deb in "$tmp"/*.deb; do
+            dpkg-deb -x "$deb" "$DEST_DIR/vendor" 2>/dev/null || true
+        done
+    fi
+    rm -rf -- "$tmp"
+
+    lib="$(find "$DEST_DIR/vendor/usr/lib" -maxdepth 2 \
+        -name 'libgtk-layer-shell.so.0' -print -quit 2>/dev/null || true)"
+    if [ -z "$lib" ]; then
+        rm -rf -- "$DEST_DIR/vendor"
+        return 0
+    fi
+    libdir="$(dirname "$lib")"
+    girdir="$libdir/girepository-1.0"
+    if ! GI_TYPELIB_PATH="$girdir" LD_LIBRARY_PATH="$libdir" "$PYTHON" \
+        -c 'import gi; gi.require_version("GtkLayerShell","0.1"); from gi.repository import GtkLayerShell' >/dev/null 2>&1; then
+        rm -rf -- "$DEST_DIR/vendor"
+    fi
+}
+
+install_layer_shell
 
 cat > "$AUTOSTART" <<EOF
 [Desktop Entry]
@@ -142,8 +181,12 @@ echo "  programa:   $DEST"
 echo "  autostart:  $AUTOSTART"
 echo
 if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
-    echo "Sesión Wayland: el aviso se muestra con el OSD nativo de Plasma"
-    echo "(sin ventana, sin robar el foco). En X11 se usa el chip de la esquina."
+    if [ -d "$DEST_DIR/vendor" ]; then
+        echo "Sesión Wayland: aviso anclado arriba a la derecha (gtk-layer-shell"
+        echo "local, sin root), sin robar el foco. En X11 se usa el chip."
+    else
+        echo "Sesión Wayland: sin gtk-layer-shell; se usa el OSD de Plasma."
+    fi
 else
     echo "Prueba a pulsar Bloq Mayús. Para el aviso grande: --popup"
 fi
